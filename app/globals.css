@@ -83,10 +83,10 @@ fieldset { margin: 0; padding: 0 0 17px; border: 0; }
 fieldset + fieldset { padding-top: 17px; border-top: 1px solid var(--line); }
 fieldset:last-child { padding-bottom: 0; }
 legend { margin-bottom: 10px; padding: 0; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .06em; }
-.field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .model-picker-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; }
 .field-grid + .field-grid, .field-grid + .field { margin-top: 9px; }
-.field-grid.three { grid-template-columns: repeat(3, 1fr); margin-bottom: 9px; }
+.field-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 9px; }
 .parallel-basic { margin-top: 9px; }
 .advanced-tp { margin-top: 11px; padding-top: 10px; border-top: 1px dashed var(--line); }
 .advanced-tp > summary { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .08em; list-style: none; cursor: pointer; user-select: none; }

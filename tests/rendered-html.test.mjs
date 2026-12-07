@@ -60,3 +60,9 @@ test("GitHub Pages output uses the repository base path", async () => {
   assert.match(html, /\/infer-memory-visualizer\/og\.png/);
   assert.doesNotMatch(html, /(?:href|src)="\/assets\//);
 });
+test("两列字段网格使用 minmax(0, 1fr)，防止长标签撑破左栏", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  const rule = /\.field-grid \{([^}]*)\}/.exec(css);
+  assert.ok(rule, "缺少 .field-grid 规则");
+  assert.match(rule[1], /minmax\(0,\s*1fr\)/);
+});

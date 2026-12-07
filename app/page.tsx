@@ -203,7 +203,6 @@ export default function Home() {
   const struct = modelData?.struct;
   // PP：仅对实现了 SupportsPP 的家族开放；层数不足或未登记时禁用。
   const ppSupport = weight ? ppEligibility(weight.rawName) : { level: "none" as const, reason: "未选择权重" };
-  const ppEligible = ppSupport.level !== "none";
   const ppClamped = struct ? Math.min(Math.max(1, Math.floor(safe(inputs.ppSize, 1))), struct.numLayers) : 1;
   const ppPartitionState = struct ? resolveStageCounts(struct.numLayers, ppClamped, inputs.ppPartition) : null;
 
@@ -383,9 +382,6 @@ export default function Home() {
       pp, stages, worstStageIndex: worstStage ? worstStage.index : null,
       total: active * total, localExperts,
     };
-  // modelData 与 weightKey 同步变化（加载一次换一个 key），ppEligible 由 weight 派生；
-  // React Compiler 无法证明这些派生值不被后续修改，这里显式豁免 memo 保留检查。
-  // eslint-disable-next-line react-hooks/preserve-manual-memoization
   }, [inputs, epSize, struct, weightResult, kvCacheModelId, weightKey]);
 
   const update = (key: keyof Inputs, value: string) => {
@@ -535,7 +531,7 @@ export default function Home() {
                 <legend>KV Cache</legend>
                 <div className="field-grid">
                   <NumberField label="Tokens / sequence" value={inputs.kvCacheTokens ?? DEFAULTS.kvCacheTokens} onChange={(v) => update("kvCacheTokens", v)} />
-                  <NumberField label="Concurrent sequences（总并发，按 DP 均分）" value={inputs.kvCacheSequences ?? DEFAULTS.kvCacheSequences} onChange={(v) => update("kvCacheSequences", v)} />
+                  <NumberField label="Concurrent sequences" value={inputs.kvCacheSequences ?? DEFAULTS.kvCacheSequences} onChange={(v) => update("kvCacheSequences", v)} />
                 </div>
                 <div className="field-grid cache-precision-fields">
                   <SelectField
@@ -555,6 +551,7 @@ export default function Home() {
                 </div>
                 <p className="field-note">
                   基于上游 kv-cache-calculator 的 {kvCacheModelId} 结构参数。
+                  并发序列为总并发，按 DP 均分到各副本。
                   {weight && describeCacheFamily(weight.name) ? ` ${describeCacheFamily(weight.name)}` : ""}
                 </p>
               </fieldset>
