@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "drizzle-orm": "0.45.2",
-    "kv-cache-calculator": "github:Gongdayao/kv-cache-calculator#76ad59a",
+    "kv-cache-calculator": "github:Eco-Sphere/kv-cache-calculator#9853972797adef494b2d6665ddfe371ab77c80a4",
     "next": "16.2.6",
     "react": "19.2.6",
     "react-dom": "19.2.6"

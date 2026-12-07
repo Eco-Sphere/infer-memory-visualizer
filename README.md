@@ -77,7 +77,7 @@
 ### 其余开销
 
 - KV Cache 基算复用 [`kv-cache-calculator`](https://github.com/Eco-Sphere/kv-cache-calculator)。其网页版的单卡分摊按缓存组头数进行（KV 组按 KV 头数切分，头数少于 TP 时在卡间重复；索引器只有单个 K 头，因此每卡保留完整副本），本仓库直接复用该结果。
-- Step-5 的索引器缓存按 **每 8 个 token 压缩成一个 FP8 摘要**（`index_head_dim = 256`，单头），其模型数据与公式仍在等待上游合并，故本分支的 `package.json` 临时指向 `github:Gongdayao/kv-cache-calculator#fa3e3e3`；上游发版后改回 `Eco-Sphere` 的 tag 即可，本仓库代码无需调整。
+- Step-5 的索引器缓存按 **每 8 个 token 压缩成一个 FP8 摘要**（`index_head_dim = 256`，单头），其模型数据与公式已随 vLLM-Ascend 适配一起合入上游 [`Eco-Sphere/kv-cache-calculator`](https://github.com/Eco-Sphere/kv-cache-calculator)，本仓库直接依赖上游 `master` 的提交。
 - 激活值与 HCCL buffer 根据 token 数、并行规模、专家数量和最大 batch size 估算。
 - ACLGraph、CANN 及算子开销允许手动配置；Device OS 当前按固定值（4.25 GiB）计入。
 
