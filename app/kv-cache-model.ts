@@ -1,3 +1,4 @@
+import { STEP5_CACHE_INFO, calculateStep5Cache } from "./step5-cache.ts";
 import kvCacheCalculator from "kv-cache-calculator";
 import kvModelData from "kv-cache-calculator/models";
 
@@ -35,6 +36,12 @@ export function cachePrecisionOptions(
   modelId: string,
   kind: "kv" | "index",
 ): { options: CachePrecision[]; defaultValue: CachePrecision } {
+  // Step-5 用本地适配的官方公式：KV 可选 BF16/FP8，Index summary 固定 FP8。
+  if (modelId === "step5-preview") {
+    return kind === "index"
+      ? { options: ["fp8_int8"], defaultValue: "fp8_int8" }
+      : { options: ["bf16_fp16", "fp8_int8"], defaultValue: "bf16_fp16" };
+  }
   const a5 = /mxfp/i.test(weightName);
   const cacheBits = Number(/-w\d+a\d+c(\d+)/i.exec(weightName)?.[1] ?? 0);
   const upstream = findUpstreamModel(modelId);
@@ -73,6 +80,7 @@ export type KvCacheModelInfo = {
   kvHeads: number;
   headDim: number;
   indexHeadDim: number;
+  source?: "local";
 };
 
 /**
@@ -89,6 +97,7 @@ function findUpstreamModel(modelId: string) {
 }
 
 export function getKvCacheModelInfo(modelId: string): KvCacheModelInfo | undefined {
+  if (modelId === "step5-preview") return STEP5_CACHE_INFO;
   const upstream = findUpstreamModel(modelId);
   if (!upstream) return undefined;
   const fields = upstream.fields;
@@ -103,7 +112,7 @@ export function getKvCacheModelInfo(modelId: string): KvCacheModelInfo | undefin
   };
 }
 
-type KvCacheInput = {
+export type KvCacheInput = {
   modelId: string;
   tokens: number;
   sequences: number;
@@ -126,6 +135,10 @@ export type KvCacheBreakdown = {
   kvCopies: number;
   effectiveKvLayers: number;
   effectiveIndexLayers: number;
+  /** 已包含在 kvCache 中的 MTP KV 增量。 */
+  mtpKvCache?: number;
+  kvFormula?: string;
+  indexFormula?: string;
 };
 
 /** 按界面输入的 MTP 层数改写上游模型字段。 */
@@ -162,6 +175,10 @@ export function calculateKvCache({
   dpSize = 1,
   layerShare = 1,
 }: KvCacheInput): KvCacheBreakdown | null {
+  if (modelId === "step5-preview") {
+    return calculateStep5Cache({ modelId, tokens, sequences, kvPrecision, indexPrecision, mtpLayers, tpSize },
+      (CACHE_PRECISIONS[kvPrecision] ?? CACHE_PRECISIONS.bf16_fp16).bytes);
+  }
   const upstream = findUpstreamModel(modelId);
   const info = getKvCacheModelInfo(modelId);
   if (!upstream || !info) return null;

@@ -65,7 +65,7 @@ test("KV_MODEL_ID 映射键均存在于某些厂商的原始权重中", () => {
   // Step 家族已接入上游 KV 数据
   assert.equal(kvCacheModelIdOf("Step-3.5-Flash"), "step-3.5-flash");
   assert.equal(kvCacheModelIdOf("Step-3.7-Flash"), "step-3.7-flash");
-  assert.equal(kvCacheModelIdOf("Step-5-Preview"), "step-5-preview");
+  assert.equal(kvCacheModelIdOf("Step-5-Preview"), "step5-preview");
   // V4.1 走 vllm-ascend 的整页缓存模型
   assert.equal(kvCacheModelIdOf("DeepSeek-V4.1-Flash"), "deepseek-v4.1-flash");
   assert.equal(kvCacheModelIdOf("DeepSeek-V4.1-Flash-1017"), "deepseek-v4.1-flash-1017");
@@ -95,4 +95,6 @@ test("Step 厂商收录 Step-5 家族（Step-5-Preview 及其 Eco-Tech 量化）
   // 二级菜单按字母序：Step-3.5-Flash < Step-3.7-Flash < Step-5-Preview
   const names = step.models.map((m) => m.name);
   assert.deepEqual([...names].sort(), names);
+  // Step-5 使用本地适配的缓存实现（不走上游 kv-cache-calculator）
+  assert.equal(kvCacheModelIdOf("Step-5-Preview"), "step5-preview");
 });

@@ -73,6 +73,10 @@ export type WeightPipeline = {
 };
 
 export type WeightParallel = {
+  /** 未传时计算完整 checkpoint；界面按启用的 MTP 层筛选权重。 */
+  mtp?: { layers: number; mainLayers: number };
+  /** Step-5 GQA 与 DSA provider group 的复制/切分布局。 */
+  step5?: boolean;
   tp: number;
   ep: number;
   attentionTp: number;
@@ -82,10 +86,28 @@ export type WeightParallel = {
   sharedExpertTp: number;
 };
 
+export type WeightFormulaGroup = {
+  name: string;
+  dtype: string;
+  shape: number[];
+  count: number;
+  bytesPerElement: number;
+  divisor: number;
+  parallelism: string;
+  full: number;
+  perDevice: number;
+};
+
+export function weightGroupFormula(group: WeightFormulaGroup): string {
+  const shape = group.shape.length ? group.shape.join(" × ") : "1";
+  return `${group.count} × (${shape}) × ${group.bytesPerElement} B ÷ ${group.parallelism} ${group.divisor} ÷ 1024³`;
+}
+
 export type ModuleBreakdown = {
   full: number;
   perDevice: number;
   tensors: number;
+  groups: WeightFormulaGroup[];
 };
 
 /**
@@ -131,12 +153,11 @@ export type WeightResult = {
 
 const VISION = ["vision", "visual", "projector", "patch_merge", "vae", "vision_model"];
 const EMBEDDING = ["embed_tokens", "word_embedding", "wte."];
-// shared_head.output 是 MTP 投机层的输出头（词表 × hidden），切分行为与 LM Head 一致。
 // shared_head.output（Step）与 shared_head.head（GLM）都是 MTP 投机层的输出头，与 LM Head 同切分。
 const LM_HEAD = ["lm_head", "final_fc", "score_head", "shared_head.output", "shared_head.head"];
-// Step 系列把共享专家写作 share_expert（无 d），需与 shared_experts 同时覆盖。
-const SHARED_EXPERT = ["shared_expert", "shared_experts", "share_expert"];
-const ROUTER = ["router", "e_score", "tid2eid", ".gate.weight", ".gate.bias"];
+// Step 系列把共享专家写作 share_expert（无 d），需与 shared_experts / shared_mlp 同时覆盖。
+const SHARED_EXPERT = ["shared_expert", "shared_experts", "share_expert", "shared_mlp"];
+const ROUTER = ["router", "expert_bias", "e_score", "tid2eid", ".gate.weight", ".gate.bias"];
 const NORM = [
   "layernorm", "rmsnorm", "norm.weight", "norm.", "norm1", "norm2", "q_norm",
   "k_norm", "kv_norm", "ln_1", "ln_2", "final_norm",
@@ -246,11 +267,19 @@ export function categorizeTensor(name: string): WeightCategory {
   // 裸名 embed.weight / head.weight（DeepSeek-V4.1 的顶层词嵌入与输出头）按词表并行。
   if (/(^|\.)embed\.weight$/.test(name)) return "embedding";
   if (/(^|\.)head\.weight$/.test(name)) return "lm_head";
-  if (includes(name, EMBEDDING)) return "embedding";
-  if (includes(name, LM_HEAD)) return "lm_head";
+  if (includes(name, EMBEDDING) || /(^|\.)(embed|tok_emb)\./i.test(name)) return "embedding";
+  if (includes(name, LM_HEAD) || /(^|\.)head\./i.test(name)
+    || /(^|\.)shared_head\.(head|output)\./i.test(name)) return "lm_head";
+  // Qwen 的共享专家输出门控是独立的标量门控，不随共享专家 TP 切分。
+  if (includes(name, ["shared_expert_gate"])) return "router";
   if (includes(name, SHARED_EXPERT)) return "shared_expert";
-  if (name.toLowerCase().includes("expert")) return "routed_expert";
+  // Kimi-K3 latent MoE 的公共投影/Norm 位于专家集合外，不按 EP 切分。
+  if (/(^|\.)routed_expert_(down|up)_proj\./i.test(name)) return "dense_mlp";
+  if (/(^|\.)routed_expert_norm\./i.test(name)) return "norm";
+  // 专家集合内的张量先归专家；集合外的 expert_bias 是 Router 的校正偏置。
+  if (/(^|\.)experts?\./i.test(name)) return "routed_expert";
   if (includes(name, ROUTER)) return "router";
+  if (name.toLowerCase().includes("expert")) return "routed_expert";
   if (isMoERoutedExpert(name)) return "routed_expert";
   if (includes(name, NORM)) return "norm";
   // 稀疏索引器单独成类，但仍按注意力 TP 切分。
@@ -270,7 +299,8 @@ export function classifyTensor(name: string): TensorModule {
 }
 
 function isOproj(name: string): boolean {
-  return includes(name, OPROJ);
+  // Ling/Ring 将 Attention 输出投影命名为 attention.dense。
+  return includes(name, OPROJ) || /(^|\.)attention\.dense\./i.test(name);
 }
 
 /** 细分类别对应的切分除数。 */
@@ -336,20 +366,53 @@ export function calculateWeightCategories(
 }
 
 function newBreakdown(): Record<TensorModule, ModuleBreakdown> {
-  const empty: ModuleBreakdown = { full: 0, perDevice: 0, tensors: 0 };
+  const empty = () => ({ full: 0, perDevice: 0, tensors: 0, groups: [] });
   return {
-    host_memory: { ...empty },
-    routed_expert: { ...empty },
-    shared_expert: { ...empty },
-    dense_mlp: { ...empty },
-    attention: { ...empty },
-    embedding: { ...empty },
-    lm_head: { ...empty },
-    router: { ...empty },
-    norm: { ...empty },
-    vision: { ...empty },
-    other: { ...empty },
+    host_memory: empty(),
+    routed_expert: empty(),
+    shared_expert: empty(),
+    dense_mlp: empty(),
+    attention: empty(),
+    embedding: empty(),
+    lm_head: empty(),
+    router: empty(),
+    norm: empty(),
+    vision: empty(),
+    other: empty(),
   };
+}
+
+/** 识别追加在主干后的层、独立 MTP 模块，以及各 MTP 层共用的投影。 */
+function mtpTensorGroup(name: string, mainLayers: number): { family: string; index: number } | "shared" | null {
+  if (includes(name, VISION)) return null;
+  const named = name.match(/(?:^|\.)(mtp|mtp_layers|nextn_predict_layers)(?:\.layers)?\.(\d+)(?:\.|$)/i);
+  if (named) return { family: named[1].toLowerCase(), index: Number(named[2]) };
+  if (/(?:^|\.)(mtp|mtp_layers|nextn_predict_layers)(?:\.|$)/i.test(name)) return "shared";
+  const layer = name.match(/(?:^|\.)layers\.(\d+)(?:\.|$)/i);
+  if (mainLayers > 0 && layer && Number(layer[1]) >= mainLayers) {
+    return { family: "appended", index: Number(layer[1]) };
+  }
+  return null;
+}
+
+function selectMtpTensors(tensors: WeightTensor[], selection: NonNullable<WeightParallel["mtp"]>): WeightTensor[] {
+  const enabled = Number.isFinite(selection.layers) ? Math.max(0, Math.floor(selection.layers)) : 0;
+  const entries = tensors.map((tensor) => ({ tensor, group: mtpTensorGroup(tensor.name, selection.mainLayers) }));
+  const families = new Map<string, number[]>();
+  for (const { group } of entries) {
+    if (!group || group === "shared") continue;
+    if (!families.has(group.family)) families.set(group.family, []);
+    families.get(group.family)!.push(group.index);
+  }
+  // 按实际存在的层编号排序，兼容从 0 或 1 开始的独立 MTP 层。
+  const ranks = new Map([...families].map(([family, indices]) => [
+    family, new Map([...new Set(indices)].sort((a, b) => a - b).map((index, rank) => [index, rank])),
+  ]));
+  return entries.filter(({ group }) => {
+    if (!group) return true;
+    if (group === "shared") return enabled > 0;
+    return ranks.get(group.family)!.get(group.index)! < enabled;
+  }).map(({ tensor }) => tensor);
 }
 
 export function calculateWeightFromTensors(
@@ -375,6 +438,10 @@ export function calculateWeightFromTensors(
       case "shared_expert":
         return sharedExpertTp;
       case "attention":
+        if (p.step5) {
+          if (/\.sparse_indexer_(k|z)\.|\.ssmax_s$/i.test(name)) return 1;
+          if (/\.(k_proj|v_proj|sparse_indexer_q|sparse_indexer_w)\./i.test(name)) return Math.min(attentionTp, 4);
+        }
         return isOproj(name) ? oprojTp : attentionTp;
       case "dense_mlp":
         return tp;
@@ -387,10 +454,28 @@ export function calculateWeightFromTensors(
     }
   };
 
+  const parallelismFor = (module: TensorModule, name: string): string => {
+    switch (module) {
+      case "routed_expert": return "EP";
+      case "shared_expert": return "Shared Expert TP";
+      case "attention":
+        if (p.step5) {
+          if (/\.sparse_indexer_(k|z)\.|\.ssmax_s$/i.test(name)) return "复制";
+          if (/\.(k_proj|v_proj|sparse_indexer_q|sparse_indexer_w)\./i.test(name)) return "KV/Provider TP（最多 4）";
+        }
+        return isOproj(name) ? "O-Proj TP" : "Attention TP";
+      case "dense_mlp": return "TP";
+      case "embedding": return "Embedding TP";
+      case "lm_head": return "LM Head TP";
+      default: return "复制";
+    }
+  };
+
   const breakdown = newBreakdown();
+  const groups = new Map<string, WeightFormulaGroup>();
   let fullWeight = 0;
 
-  for (const t of tensors) {
+  for (const t of p.mtp ? selectMtpTensors(tensors, p.mtp) : tensors) {
     if (pipeline) {
       const owner = stageOfTensor(t.name, pipeline.ranges);
       // 复本张量（vision / rotation 等）每个 stage 都持有；其余必须落在本 stage。
@@ -402,7 +487,25 @@ export function calculateWeightFromTensors(
     const b = breakdown[tensorModule];
     b.full += bytes;
     b.tensors += 1;
-    b.perDevice += bytes / divisorFor(tensorModule, t.name);
+    const divisor = divisorFor(tensorModule, t.name);
+    b.perDevice += bytes / divisor;
+
+    // 只合并重复层/专家编号；不同投影、dtype、shape 和切分规则分别展示。
+    const name = t.name.replace(/\.\d+(?=\.|$)/g, ".*");
+    const parallelism = parallelismFor(tensorModule, t.name);
+    const numel = t.shape.reduce((product, dim) => product * dim, 1);
+    const bytesPerElement = numel ? bytes / numel : 0;
+    const key = JSON.stringify([tensorModule, name, t.dtype, t.shape, bytesPerElement, divisor, parallelism]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { name, dtype: t.dtype, shape: [...t.shape], count: 0, bytesPerElement,
+        divisor, parallelism, full: 0, perDevice: 0 };
+      groups.set(key, group);
+      b.groups.push(group);
+    }
+    group.count += 1;
+    group.full += bytes;
+    group.perDevice += bytes / divisor;
   }
 
   const perDeviceWeight = Object.values(breakdown).reduce((s, b) => s + b.perDevice, 0);

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   fetchModelWeightData,
+  fetchSafetensorsShards,
   getCachedModelWeightData,
 } from "../app/modelscope.ts";
 
@@ -142,7 +143,7 @@ test("同名张量跨分片重复出现时只计一次", async () => {
   globalThis.fetch = (async (input) => {
     const u = String(input);
     if (u.includes("config.json")) return new Response(JSON.stringify(CONFIG), { status: 200, headers: { "content-type": "application/json" } });
-    if (u.includes("safetensors.index.json")) return new Response(JSON.stringify({ weight_map: { "a.weight": "a.safetensors", "b.weight": "b.safetensors" } }), { status: 200 });
+    if (u.includes("safetensors.index.json")) return new Response(JSON.stringify({ weight_map: { "a.weight": "a.safetensors", "b.weight": "b.safetensors", "dup.weight": "a.safetensors" } }), { status: 200 });
     if (u.includes("optional/quarot.safetensors")) return new Response("not found", { status: 404 });
     if (u.includes("quarot.safetensors")) return new Response("not found", { status: 404 });
     if (u.includes("a.safetensors")) return new Response(headerA, { status: 206 });
@@ -159,4 +160,74 @@ test("同名张量跨分片重复出现时只计一次", async () => {
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("发现旧版 Eco-Tech 动态量化索引，不误判为缺少权重", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async input => {
+    const url = String(input);
+    calls.push(url);
+    if (url.endsWith("/quant_model_weight_w8a8_dynamic.safetensors.index.json")) {
+      return new Response(JSON.stringify({ weight_map: {
+        "model.layers.3.mlp.experts.0.gate_proj.weight": "quant_model_weight_w8a8_dynamic-00001-of-00162.safetensors",
+        "model.layers.3.mlp.experts.1.gate_proj.weight": "quant_model_weight_w8a8_dynamic-00002-of-00162.safetensors",
+        "model.layers.3.mlp.experts.0.gate_proj.weight_scale": "quant_model_weight_w8a8_dynamic-00001-of-00162.safetensors",
+      } }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    const shards = await fetchSafetensorsShards("Eco-Tech", "DeepSeek-R1-0528-w8a8-mtp-QuaRot");
+    assert.deepEqual(shards, [
+      "quant_model_weight_w8a8_dynamic-00001-of-00162.safetensors",
+      "quant_model_weight_w8a8_dynamic-00002-of-00162.safetensors",
+    ]);
+    assert.ok(calls.every(url => url.endsWith(".index.json")), "只读取索引定位分片");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+
+test("兼容 Qwen2.5-VL 的量化索引和单文件名称", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/Qwen2.5-VL-72B-Instruct-w8a8/") && url.endsWith("/quant_model_weights.index.json")) {
+      return new Response(JSON.stringify({ weight_map: { "model.embed_tokens.weight": "quant_model_weights-00001-of-00025.safetensors" } }), { status: 200 });
+    }
+    if (url.includes("/Qwen2.5-VL-7B-Instruct-w8a8/") && url.endsWith("/quant_model_weight_w8a8.safetensors")) {
+      assert.equal(init.headers.Range, "bytes=0-7");
+      return new Response(new Uint8Array(8), { status: 206 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    assert.deepEqual(await fetchSafetensorsShards("Eco-Tech", "Qwen2.5-VL-72B-Instruct-w8a8"), ["quant_model_weights-00001-of-00025.safetensors"]);
+    assert.deepEqual(await fetchSafetensorsShards("Eco-Tech", "Qwen2.5-VL-7B-Instruct-w8a8"), ["quant_model_weight_w8a8.safetensors"]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("weight_map 指定张量来源，忽略其他分片中遗留的同名副本", async () => {
+  const original = globalThis.fetch;
+  const duplicate = { dtype: "BF16", shape: [64, 64], data_offsets: [0, 8192] };
+  const first = makeHeaderFile({ "model.embed_tokens.weight": duplicate });
+  const second = makeHeaderFile({ "model.embed_tokens.weight": duplicate, "model.norm.weight": duplicate });
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (url.endsWith("config.json")) return new Response(JSON.stringify(CONFIG));
+    if (url.endsWith("model.safetensors.index.json")) return new Response(JSON.stringify({ weight_map: {
+      "model.embed_tokens.weight": "a.safetensors", "model.norm.weight": "b.safetensors",
+    } }));
+    if (url.endsWith("/a.safetensors")) return new Response(first, { status: 206 });
+    if (url.endsWith("/b.safetensors")) return new Response(second, { status: 206 });
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    const data = await fetchModelWeightData("test-owner", "step5-duplicate-weights");
+    assert.deepEqual(data.tensors.map(t => t.name), ["model.embed_tokens.weight", "model.norm.weight"]);
+  } finally { globalThis.fetch = original; }
 });
