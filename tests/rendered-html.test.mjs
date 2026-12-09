@@ -36,6 +36,10 @@ test("server-renders the inference memory planner shell", async () => {
   assert.match(html, /CANN \+ PTA \+ 算子/);
   assert.match(html, /Device OS/);
   assert.match(html, /我要贡献/);
+  // 右上角导出按钮：未选权重时禁用（SSR 初始态）
+  assert.match(html, /<button class="top-link export-button" type="button" disabled=""/);
+  assert.match(html, /导出 Excel/);
+  assert.match(html, /请先选择权重后再导出/);
   assert.match(html, /infer-memory-visualizer\/blob\/main\/CONTRIBUTING\.md/);
   assert.match(html, /<strong>\d+\.\d{2}<\/strong><span>GiB<\/span>/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
@@ -55,4 +59,10 @@ test("GitHub Pages output uses the repository base path", async () => {
   assert.match(html, /\/infer-memory-visualizer\/assets\//);
   assert.match(html, /\/infer-memory-visualizer\/og\.png/);
   assert.doesNotMatch(html, /(?:href|src)="\/assets\//);
+});
+test("两列字段网格使用 minmax(0, 1fr)，防止长标签撑破左栏", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  const rule = /\.field-grid \{([^}]*)\}/.exec(css);
+  assert.ok(rule, "缺少 .field-grid 规则");
+  assert.match(rule[1], /minmax\(0,\s*1fr\)/);
 });

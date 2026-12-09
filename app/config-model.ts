@@ -47,8 +47,10 @@ function num(out: Record<string, unknown>, candidates: string[]): number {
 }
 
 /**
+/**
  * 优先取 text_config / llm_config 下的语言部分字段，再回退顶层。
- * 做法：先整体 flatten，候选名按语言配置前缀优先排列。
+ * 做法：先整体 flatten，候选名按语言配置前缀优先排列（Step 这类把语言字段嵌在
+ * text_config 里的架构也能取到值）。
  */
 function langNum(
   flat: Record<string, unknown>,
@@ -81,6 +83,7 @@ export function extractModelStructure(config: Record<string, unknown>): ModelStr
   const kvHeads = langNum(
     flat,
     ["num_key_value_heads"],
+    // Step 系列用 num_attention_groups 表示 GQA 的 KV 分组数。
     ["num_kv_heads", "n_head_kv", "kv_heads", "num_attention_groups"],
   );
   const headDim = langNum(flat, ["head_dim"], ["head_size"]);
@@ -100,6 +103,7 @@ export function extractModelStructure(config: Record<string, unknown>): ModelStr
   const topK = langNum(
     flat,
     ["num_experts_per_tok", "num_experts_per_token"],
+    // moe_top_k 是 Step 系列（含 Step-3.5/3.7/5）的字段名。
     ["top_k", "moe_topk", "moe_top_k", "num_selected_experts"],
   );
   const sharedExperts = langNum(flat, ["n_shared_experts"], ["num_shared_experts"]);

@@ -2,13 +2,19 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { MODEL_INDEX, QUANT_OWNER, kvCacheModelIdOf, type Vendor } from "./model-index";
-import { CACHE_PRECISIONS, calculateKvCache, getKvCacheModelInfo, type CachePrecision } from "./kv-cache-model";
+import { CACHE_PRECISIONS, cachePrecisionOptions, calculateKvCache, describeCacheFamily, getKvCacheModelInfo, type CachePrecision } from "./kv-cache-model";
 import { fetchModelWeightData, type ModelWeightData, type WeightLoadProgress } from "./modelscope";
 import { calculateWeightFromTensors, weightGroupFormula, type TensorModule } from "./weight-calc";
+import { buildExportSheet, exportFileName } from "./export-excel";
+import { downloadXlsx } from "./xlsx";
+import { partitionLayers, ppEligibility, resolveStageCounts, stageRanges } from "./pp-plan";
 
 type Inputs = {
   maxBatchedTokens: number;
   dpSize: number;
+  ppSize: number;
+  /** 每级层数分布（如 "15,15,16,15"）；留空表示自动分区。 */
+  ppPartition: string;
   tpSize: number;
   attentionTpSize: number | null;
   oprojTpSize: number | null;
@@ -28,6 +34,8 @@ type Inputs = {
 const DEFAULTS: Inputs = {
   maxBatchedTokens: 4096,
   dpSize: 8,
+  ppSize: 1,
+  ppPartition: "",
   tpSize: 4,
   attentionTpSize: null,
   oprojTpSize: null,
@@ -53,6 +61,7 @@ const align = (value: number, boundary: number) =>
 const align480To512 = (value: number) => Math.ceil(value / 480) * 512;
 
 const MODULE_LABEL: Record<TensorModule, string> = {
+  host_memory: "Engram/PLE（主机内存）",
   routed_expert: "路由专家",
   shared_expert: "共享专家",
   dense_mlp: "Dense MLP",
@@ -195,6 +204,10 @@ export default function Home() {
   }, [weightKey, weight]);
 
   const struct = modelData?.struct;
+  // PP：仅对实现了 SupportsPP 的家族开放；层数不足或未登记时禁用。
+  const ppSupport = weight ? ppEligibility(weight.rawName) : { level: "none" as const, reason: "未选择权重" };
+  const ppClamped = struct ? Math.min(Math.max(1, Math.floor(safe(inputs.ppSize, 1))), struct.numLayers) : 1;
+  const ppPartitionState = struct ? resolveStageCounts(struct.numLayers, ppClamped, inputs.ppPartition) : null;
 
   // 权重切分仅依赖已缓存的张量清单与并行参数：改 DP/TP 时只重算、不重拉。
   const weightResult = useMemo(() => {
@@ -214,12 +227,58 @@ export default function Home() {
   }, [modelData, inputs.tpSize, inputs.dpSize, inputs.attentionTpSize, inputs.oprojTpSize, inputs.embeddingTpSize, inputs.lmHeadTpSize, inputs.sharedExpertTpSize, inputs.mtpLayers]);
 
   const kvCacheModelId = weight ? kvCacheModelIdOf(weight.rawName) : undefined;
+  // 精度档位由"权重形态 + 权重名里的 c 位 + 模型族"决定；不受支持的档位不渲染。
+  const kvPrecisionSpec = kvCacheModelId && weight
+    ? cachePrecisionOptions(weight.name, kvCacheModelId, "kv")
+    : { options: [], defaultValue: DEFAULTS.kvPrecision as CachePrecision };
+  const indexPrecisionSpec = kvCacheModelId && weight
+    ? cachePrecisionOptions(weight.name, kvCacheModelId, "index")
+    : { options: [], defaultValue: DEFAULTS.indexCachePrecision as CachePrecision };
+  const kvPrecisionOptions = kvPrecisionSpec.options;
+  const indexPrecisionOptions = indexPrecisionSpec.options;
+  const kvPrecisionValue = kvPrecisionOptions.includes((inputs.kvPrecision ?? DEFAULTS.kvPrecision) as CachePrecision)
+    ? (inputs.kvPrecision as CachePrecision)
+    : kvPrecisionSpec.defaultValue;
+  const indexPrecisionValue = indexPrecisionOptions.includes((inputs.indexCachePrecision ?? DEFAULTS.indexCachePrecision) as CachePrecision)
+    ? (inputs.indexCachePrecision as CachePrecision)
+    : indexPrecisionSpec.defaultValue;
+
+  // 首次设置 PP（或换权重）时用自动分区回填层数分布；用户手改后不再覆盖。
+  useEffect(() => {
+    if (!struct) return;
+    const layers = struct.numLayers;
+    const pp = Math.min(Math.max(1, Math.floor(safe(inputs.ppSize, 1))), layers);
+    const text = pp > 1 ? partitionLayers(layers, pp).join(",") : "";
+    /* eslint-disable react-hooks/set-state-in-effect */
+    setInputs((current) => (current.ppPartition === text ? current : { ...current, ppPartition: text }));
+    /* eslint-enable react-hooks/set-state-in-effect */
+  }, [weightKey, struct, inputs.ppSize]);
+
+  // 切换权重时按"权重名 + 模型族"重新预选缓存精度（c8 → 8bit、无 c → BF16）。
+  useEffect(() => {
+    if (!weight || !kvCacheModelId) return;
+    const kvSpec = cachePrecisionOptions(weight.name, kvCacheModelId, "kv");
+    const idxSpec = cachePrecisionOptions(weight.name, kvCacheModelId, "index");
+    /* eslint-disable react-hooks/set-state-in-effect */
+    setInputs((current) => ({
+      ...current,
+      kvPrecision: kvSpec.defaultValue,
+      indexCachePrecision: idxSpec.options.length > 0 ? idxSpec.defaultValue : current.indexCachePrecision,
+    }));
+    /* eslint-enable react-hooks/set-state-in-effect */
+  }, [weight, kvCacheModelId]);
   const isStep5 = kvCacheModelId === "step5-preview";
   const epSize = Math.max(1, Math.floor(safe(inputs.tpSize, 1)) * Math.floor(safe(inputs.dpSize, 1)));
 
   const result = useMemo(() => {
     // 仅在「已选权重 且 权重数据已加载」后显示非零占用；加载期间保持全 0，避免预填充。
     const active = weightKey && struct ? 1 : 0;
+    // 精度档位由权重自身推导（c8 → 8bit、mxfp → A5 形态），不受支持的档位回落到默认值。
+    const weightName = weightKey ? weightKey.slice(weightKey.indexOf("/") + 1) : "";
+    const kvSpec = weightName && kvCacheModelId ? cachePrecisionOptions(weightName, kvCacheModelId, "kv") : null;
+    const idxSpec = weightName && kvCacheModelId ? cachePrecisionOptions(weightName, kvCacheModelId, "index") : null;
+    const kvPrecision = kvSpec && kvSpec.options.includes(inputs.kvPrecision) ? inputs.kvPrecision : (kvSpec?.defaultValue ?? inputs.kvPrecision);
+    const indexPrecision = idxSpec && idxSpec.options.includes(inputs.indexCachePrecision) ? inputs.indexCachePrecision : (idxSpec?.defaultValue ?? inputs.indexCachePrecision);
     const H = struct?.hiddenSize ?? 0;
     const T = safe(inputs.maxBatchedTokens);
     const dp = Math.max(1, safe(inputs.dpSize, 1));
@@ -254,16 +313,67 @@ export default function Home() {
       modelId: kvCacheModelId,
       tokens: safe(inputs.kvCacheTokens, DEFAULTS.kvCacheTokens),
       sequences: safe(inputs.kvCacheSequences, DEFAULTS.kvCacheSequences),
-      kvPrecision: inputs.kvPrecision ?? DEFAULTS.kvPrecision,
-      indexPrecision: inputs.indexCachePrecision ?? DEFAULTS.indexCachePrecision,
+      kvPrecision,
+      indexPrecision,
       mtpLayers: Math.floor(safe(inputs.mtpLayers)),
       tpSize: attentionTp,
+      dpSize: dp,
     }) ?? null : null;
     const kvCache = kvCacheBreakdown?.total ?? 0;
 
-    const weight = weightResult?.perDeviceWeight ?? 0;
+    // ---- PP：理论计算器，对所有模型开放；层数分布可手填，非法时回退自动分区 ----
+    const pp = struct ? Math.min(Math.max(1, Math.floor(safe(inputs.ppSize, 1))), struct.numLayers) : 1;
+    const resolved = struct ? resolveStageCounts(struct.numLayers, pp, inputs.ppPartition) : null;
+    let stages: Array<{ index: number; start: number; end: number; weight: number; kv: number; total: number }> | null = null;
+    if (pp > 1 && struct && modelData && resolved) {
+      const parallel = {
+        tp,
+        ep,
+        attentionTp,
+        oprojTp: Math.max(1, Math.floor(safe(inputs.oprojTpSize ?? tp, 1))),
+        embeddingTp: Math.max(1, Math.floor(safe(inputs.embeddingTpSize ?? tp, 1))),
+        lmHeadTp: Math.max(1, Math.floor(safe(inputs.lmHeadTpSize ?? tp, 1))),
+        sharedExpertTp: Math.max(1, Math.floor(safe(inputs.sharedExpertTpSize, 1))),
+      };
+      const ranges = stageRanges(resolved.counts);
+      stages = ranges.map(([from, to], index) => {
+        // Step-5 的权重切分需要 step5/mtp 选项；MTP 层固定末级。
+        const stageParallel = {
+          ...parallel,
+          step5: modelData.struct.modelType === "step5_vl",
+          mtp: { layers: index === pp - 1 ? Math.floor(safe(inputs.mtpLayers)) : 0, mainLayers: struct.numLayers },
+        };
+        const wr = calculateWeightFromTensors(modelData.tensors, stageParallel, { ranges, stage: index });
+        const stageKv = kvCacheModelId
+          ? calculateKvCache({
+              modelId: kvCacheModelId,
+              tokens: safe(inputs.kvCacheTokens, DEFAULTS.kvCacheTokens),
+              sequences: safe(inputs.kvCacheSequences, DEFAULTS.kvCacheSequences),
+              kvPrecision,
+              indexPrecision,
+              mtpLayers: index === pp - 1 ? Math.floor(safe(inputs.mtpLayers)) : 0,
+              tpSize: attentionTp,
+              dpSize: dp,
+              layerShare: (to - from) / struct.numLayers,
+            })
+          : null;
+        const stageKvBytes = stageKv?.total ?? 0;
+        return {
+          index,
+          start: from,
+          end: to,
+          weight: wr.perDeviceWeight,
+          kv: stageKvBytes,
+          total: wr.perDeviceWeight + stageKvBytes + activation + hccl + graph + cann + deviceOS,
+        };
+      });
+    }
+    const worstStage = stages ? stages.reduce((best, item) => (item.total > best.total ? item : best), stages[0]) : null;
+
+    const weight = worstStage ? worstStage.weight : (weightResult?.perDeviceWeight ?? 0);
     const fullWeight = weightResult?.fullWeight ?? 0;
-    const total = weight + kvCache + activation + hccl + graph + cann + deviceOS;
+    const kvCacheForTotal = worstStage ? worstStage.kv : kvCache;
+    const total = weight + kvCacheForTotal + activation + hccl + graph + cann + deviceOS;
 
     return {
       activation: active * activation,
@@ -281,6 +391,7 @@ export default function Home() {
       attentionTp, graph: active * graph, cann: active * cann, deviceOS: active * deviceOS,
       weight: active * weight, fullWeight: active * fullWeight, kvCache: active * kvCache,
       kvCacheBreakdown, kvCacheInfo, weightResult,
+      pp, stages, worstStageIndex: worstStage ? worstStage.index : null,
       total: active * total, localExperts,
     };
   }, [inputs, epSize, struct, weightResult, kvCacheModelId, weightKey]);
@@ -296,6 +407,21 @@ export default function Home() {
     setModelName("");
     setWeightKey("");
     setInputs(DEFAULTS);
+  };
+
+  // 导出当前权重的显存明细；未选择权重时不触发。
+  const exportExcel = () => {
+    if (!weight || !struct || !result.weightResult) return;
+    const exportWeight = { owner: weight.owner, name: weight.name, kind: weight.kind, rawName: weight.rawName };
+    const sheet = buildExportSheet({
+      weight: exportWeight,
+      struct,
+      inputs,
+      result,
+      epSize,
+      kvCacheModelId,
+    });
+    downloadXlsx([sheet], exportFileName(exportWeight));
   };
 
   const categories = [
@@ -346,6 +472,21 @@ export default function Home() {
               </svg>
               我要贡献
             </a>
+            <button
+              className="top-link export-button"
+              type="button"
+              onClick={exportExcel}
+              disabled={!weight}
+              title={weight ? "导出当前权重的显存明细到 Excel" : "请先选择权重后再导出"}
+              aria-label="导出当前权重的显存明细到 Excel"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 3v12" />
+                <path d="m7 10 5 5 5-5" />
+                <path d="M4 21h16" />
+              </svg>
+              导出 Excel
+            </button>
             <button className="theme-toggle" type="button" onClick={() => setDark((value) => !value)} aria-label={dark ? "切换到浅色模式" : "切换到深色模式"}>
               <span>{dark ? "☀" : "☾"}</span>{dark ? "浅色" : "深色"}
             </button>
@@ -405,10 +546,28 @@ export default function Home() {
                   <NumberField label="Concurrent sequences" value={inputs.kvCacheSequences ?? DEFAULTS.kvCacheSequences} onChange={(v) => update("kvCacheSequences", v)} />
                 </div>
                 <div className="field-grid cache-precision-fields">
-                  <SelectField label="KV precision" value={inputs.kvPrecision ?? DEFAULTS.kvPrecision} onChange={(value) => setInputs((current) => ({ ...current, kvPrecision: value as CachePrecision }))} options={Object.entries(CACHE_PRECISIONS).map(([value, item]) => ({ value, label: item.label }))} />
-                  <SelectField label="Index precision" value={isStep5 ? "fp8_int8" : inputs.indexCachePrecision ?? DEFAULTS.indexCachePrecision} onChange={(value) => setInputs((current) => ({ ...current, indexCachePrecision: value as CachePrecision }))} options={isStep5 ? [{ value: "fp8_int8", label: "FP8 summary（固定）" }] : Object.entries(CACHE_PRECISIONS).map(([value, item]) => ({ value, label: item.label }))} />
+                  <SelectField
+                    label="KV precision"
+                    value={kvPrecisionValue}
+                    onChange={(value) => setInputs((current) => ({ ...current, kvPrecision: value as CachePrecision }))}
+                    options={kvPrecisionOptions.map((value) => ({ value, label: CACHE_PRECISIONS[value].label }))}
+                  />
+                  {indexPrecisionOptions.length > 0 && (
+                    <SelectField
+                      label="Index precision"
+                      value={indexPrecisionValue}
+                      onChange={(value) => setInputs((current) => ({ ...current, indexCachePrecision: value as CachePrecision }))}
+                      options={indexPrecisionOptions.map((value) => ({ value, label: CACHE_PRECISIONS[value].label }))}
+                    />
+                  )}
                 </div>
-                <p className="field-note">{isStep5 ? "Step-5 官方结构本地适配：69 个 512-token 滑窗层 + 23 个 DSA 层；Index summary 按 FP8 计入。缓存按分配容量估算，不含页表等元数据。" : `基于上游 kv-cache-calculator 的 ${kvCacheModelId} 结构参数。`}</p>
+                <p className="field-note">
+                  {isStep5
+                    ? "Step-5 官方结构本地适配：69 个 512-token 滑窗层 + 23 个 DSA 层；Index summary 按 FP8 计入。缓存按分配容量估算，不含页表等元数据。"
+                    : `基于上游 kv-cache-calculator 的 ${kvCacheModelId} 结构参数。`}
+                  并发序列为总并发，按 DP 均分到各副本。
+                  {weight && describeCacheFamily(weight.name) ? ` ${describeCacheFamily(weight.name)}` : ""}
+                </p>
               </fieldset>
             )}
 
@@ -417,7 +576,32 @@ export default function Home() {
               <div className="field-grid">
                 <NumberField label="DP size" value={inputs.dpSize} onChange={(v) => update("dpSize", v)} />
                 <NumberField label="TP size" value={inputs.tpSize} onChange={(v) => update("tpSize", v)} />
+                {struct && (
+                  <NumberField label="PP size" value={inputs.ppSize ?? 1} onChange={(v) => update("ppSize", v)} />
+                )}
               </div>
+              {struct && ppClamped > 1 && (
+                <>
+                  <div className="field-grid">
+                    <TextField
+                      label="每级层数（逗号分隔）"
+                      value={inputs.ppPartition ?? ""}
+                      onChange={(value) => setInputs((current) => ({ ...current, ppPartition: value }))}
+                    />
+                  </div>
+                  <p className="field-note">
+                    自动分区：{partitionLayers(struct.numLayers, ppClamped).join(",")}
+                    {ppPartitionState
+                      ? ppPartitionState.valid
+                        ? `；当前按${ppPartitionState.source === "manual" ? "手动" : "自动"}分布计算。`
+                        : "；输入非法（个数需等于 PP、每级 ≥1、总和需等于层数），已回退自动分区。"
+                      : ""}
+                  </p>
+                </>
+              )}
+              {weight && ppSupport.level === "none" && (
+                <p className="field-note">该家族未在 Ascend 验证 PP，以下为理论计算结果，仅供参考。</p>
+              )}
               <div className="parallel-basic">
                 <NumberField label="Shared Expert TP" value={inputs.sharedExpertTpSize} onChange={(v) => update("sharedExpertTpSize", v)} />
               </div>
@@ -518,6 +702,35 @@ export default function Home() {
               ))}
             </div>
 
+            {result.stages && result.pp > 1 && (
+              <article className="breakdown-card">
+                <div className="panel-heading">
+                  <div><span className="eyebrow">PIPELINE</span><h2>PP 各 stage 显存</h2></div>
+                  <span className="unit-pill">GiB</span>
+                </div>
+                <table className="stage-table">
+                  <thead>
+                    <tr><th>Stage</th><th>层区间</th><th>权重</th><th>KV</th><th>合计</th></tr>
+                  </thead>
+                  <tbody>
+                    {result.stages.map((stage) => (
+                      <tr key={stage.index} className={stage.index === result.worstStageIndex ? "worst" : undefined}>
+                        <td>#{stage.index}</td>
+                        <td>[{stage.start}, {stage.end})</td>
+                        <td>{formatGiB(stage.weight)}</td>
+                        <td>{formatGiB(stage.kv)}</td>
+                        <td>{formatGiB(stage.total)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <p className="field-note">
+                  单卡显存取最重的 stage（当前 #{result.worstStageIndex}）。PP 只切层：embedding 固定在 stage 0，
+                  final norm / LM head / draft 层固定在末级；专家仍按 DP×TP 切分，不随 PP 再切。
+                </p>
+              </article>
+            )}
+
             <article className="breakdown-card">
               <div className="panel-heading">
                 <div><span className="eyebrow">MEMORY MAP</span><h2>显存构成</h2></div>
@@ -568,7 +781,7 @@ export default function Home() {
                 {result.kvCacheInfo && result.kvCacheBreakdown && (
                   <DetailSection title="KV + Index Cache" value={result.kvCache} tone="cyan" precision={3}>
                     <DetailRow
-                      label={`K/V Cache（${CACHE_PRECISIONS[inputs.kvPrecision ?? DEFAULTS.kvPrecision].label}）`}
+                      label={`K/V Cache（${CACHE_PRECISIONS[kvPrecisionValue].label}）`}
                       value={result.kvCacheBreakdown.kvCache}
                       precision={3}
                       formula={result.kvCacheBreakdown.kvFormula ?? `${inputs.kvCacheTokens ?? DEFAULTS.kvCacheTokens} × ${inputs.kvCacheSequences ?? DEFAULTS.kvCacheSequences} × ${result.kvCacheInfo.layers} + MTP ${inputs.mtpLayers} × ${result.kvCacheBreakdown.kvCopies} × (${result.kvCacheInfo.kvHeads} ÷ TP ${result.attentionTp}) × ${result.kvCacheInfo.headDim} × ${result.kvCacheBreakdown.kvBytesPerElement} B`}
@@ -626,6 +839,15 @@ function NumberField({ label, value, onChange, step = "1" }: { label: string; va
     <label className="field">
       <span>{label}</span>
       <input type="number" min="0" step={step} value={value} onChange={(event) => onChange(event.target.value)} />
+    </label>
+  );
+}
+
+function TextField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <input type="text" value={value} onChange={(event) => onChange(event.target.value)} />
     </label>
   );
 }

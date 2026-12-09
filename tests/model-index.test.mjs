@@ -62,7 +62,21 @@ test("KV_MODEL_ID 映射键均存在于某些厂商的原始权重中", () => {
     assert.ok(allRaw.has(raw), `KV 映射键 ${raw} 应存在于原始权重清单`);
   }
   assert.equal(kvCacheModelIdOf("MiniMax-M3"), "minimax-m3");
-  assert.equal(kvCacheModelIdOf("Step-3.5-Flash"), undefined);
+  // Step 家族已接入上游 KV 数据
+  assert.equal(kvCacheModelIdOf("Step-3.5-Flash"), "step-3.5-flash");
+  assert.equal(kvCacheModelIdOf("Step-3.7-Flash"), "step-3.7-flash");
+  assert.equal(kvCacheModelIdOf("Step-5-Preview"), "step5-preview");
+  // V4.1 走 vllm-ascend 的整页缓存模型
+  assert.equal(kvCacheModelIdOf("DeepSeek-V4.1-Flash"), "deepseek-v4.1-flash");
+  assert.equal(kvCacheModelIdOf("DeepSeek-V4.1-Flash-1017"), "deepseek-v4.1-flash-1017");
+  // 结构完全匹配已有上游模型的权重直接复用其 KV 数据
+  assert.equal(kvCacheModelIdOf("Qwen3-235B-A22B-Instruct-2507"), "qwen3-235b-a22b");
+  assert.equal(kvCacheModelIdOf("Qwen3-VL-32B-Instruct"), "qwen3-32b");
+  assert.equal(kvCacheModelIdOf("KIMI-k2-Instruct-0905"), "kimi-k2.5");
+  assert.equal(kvCacheModelIdOf("DeepSeek-V3.1"), "deepseek-v3");
+  assert.equal(kvCacheModelIdOf("DeepSeek-V4-Flash-Vision-Exp"), "deepseek-v4-flash");
+  // 上游尚未收录的模型保持无 KV 公式
+  assert.equal(kvCacheModelIdOf("Kimi-K3.1-Pro"), undefined);
 });
 
 test("量化权重统一 owner 为 Eco-Tech", () => {
@@ -70,9 +84,17 @@ test("量化权重统一 owner 为 Eco-Tech", () => {
   assert.ok(allQuant.length > 0);
   assert.equal(QUANT_OWNER, "Eco-Tech");
 });
-test("Step-5-Preview registers official and Eco-Tech weights with the local cache adapter", () => {
-  const step = MODEL_INDEX.find(v => v.brand === "Step");
+
+test("Step 厂商收录 Step-5 家族（Step-5-Preview 及其 Eco-Tech 量化）", () => {
+  const step = MODEL_INDEX.find((v) => v.brand === "Step");
+  assert.ok(step, "应存在 Step 厂商");
   assert.equal(step.owner, "stepfun-ai");
-  assert.deepEqual(step.models.find(m => m.name === "Step-5-Preview"), { name: "Step-5-Preview", quantized: ["Step-5-Preview-w8a8-mxfp8"] });
+  const preview = step.models.find((m) => m.name === "Step-5-Preview");
+  assert.ok(preview, "应收录 Step-5-Preview");
+  assert.deepEqual(preview.quantized, ["Step-5-Preview-w8a8-mxfp8"]);
+  // 二级菜单按字母序：Step-3.5-Flash < Step-3.7-Flash < Step-5-Preview
+  const names = step.models.map((m) => m.name);
+  assert.deepEqual([...names].sort(), names);
+  // Step-5 使用本地适配的缓存实现（不走上游 kv-cache-calculator）
   assert.equal(kvCacheModelIdOf("Step-5-Preview"), "step5-preview");
 });

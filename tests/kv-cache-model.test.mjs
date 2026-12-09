@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { calculateKvCache, getKvCacheModelInfo } from "../app/kv-cache-model.ts";
+import { cachePrecisionOptions, calculateKvCache, getKvCacheModelInfo } from "../app/kv-cache-model.ts";
 
 test("MiniMax M3 stores K and V separately and supports FP4 index cache", () => {
   const info = getKvCacheModelInfo("minimax-m3");
@@ -135,4 +135,27 @@ test("Step-5 默认容量下每个 MTP 层的缓存增量在三位 GiB 显示中
     assert.equal(results[i].total - results[0].total, results[i].mtpKvCache);
     assert.equal(results[i].indexCache, 8 * 23 * (131072 / 8) * 256);
   }
+});
+
+test("精度档位按权重形态与 c 位推导，Step-5 固定 FP8 summary", () => {
+  const plain = cachePrecisionOptions("GLM-5.3-w8a8c8", "glm-5.3", "kv");
+  assert.deepEqual(plain.options, ["bf16_fp16", "fp8_int8"]);
+  assert.equal(plain.defaultValue, "fp8_int8");
+
+  const a5 = cachePrecisionOptions("GLM-5.3-w4a4c8-mxfp4", "glm-5.3", "kv");
+  assert.deepEqual(a5.options, ["bf16_fp16", "mxfp8"]);
+  assert.equal(a5.defaultValue, "mxfp8");
+
+  const raw = cachePrecisionOptions("Qwen3-32B-w8a8", "qwen3-32b", "kv");
+  assert.equal(raw.defaultValue, "bf16_fp16");
+
+  const v41 = cachePrecisionOptions("DeepSeek-V4.1-Flash-w8a8-mxfp8", "deepseek-v4.1-flash", "kv");
+  assert.deepEqual(v41.options, ["bf16_fp16", "mxfp8", "mxfp4"]);
+
+  assert.deepEqual(cachePrecisionOptions("Kimi-K2.5-w4a8", "kimi-k2.5", "index").options, []);
+  assert.deepEqual(cachePrecisionOptions("MiniMax-M3-w8a8c8", "minimax-m3", "index").options, ["bf16_fp16"]);
+
+  // Step-5 用本地实现：KV 可选 BF16/FP8，Index 固定 FP8 summary
+  assert.deepEqual(cachePrecisionOptions("Step-5-Preview-w8a8-mxfp8", "step5-preview", "kv").options, ["bf16_fp16", "fp8_int8"]);
+  assert.deepEqual(cachePrecisionOptions("Step-5-Preview-w8a8-mxfp8", "step5-preview", "index").options, ["fp8_int8"]);
 });
